@@ -45,6 +45,12 @@ public final class BladeRfDevice implements AutoCloseable {
     public static final long RETUNE_NOW = 0;
     /** Largest number of names that {@link #gainStages} and {@link #rfPorts} ask for. */
     private static final int MAX_NAMES = 64;
+    // FPGA configuration GPIO bits that select the sample format (bladeRF1.h).
+    static final long GPIO_TIMESTAMP = 1L << 16;
+    static final long GPIO_TIMESTAMP_DIV2 = 1L << 17;
+    static final long GPIO_PACKET = 1L << 19;
+    static final long GPIO_8BIT_MODE = 1L << 20;
+    static final long GPIO_HIGHLY_PACKED_MODE = 1L << 21;
 
     private final MemorySegment handle;
     private final Object lifecycleLock = new Object();
@@ -609,6 +615,7 @@ public final class BladeRfDevice implements AutoCloseable {
             if (rxStream != null && rxStream.isRunning()) {
                 throw new IllegalStateException("A receive stream is already running");
             }
+            setStreamFormat(format, txStream);
             rxStream = BladeRfStream.start(this, handle(), layout, format, config, listener, null);
             return rxStream;
         }
@@ -635,9 +642,46 @@ public final class BladeRfDevice implements AutoCloseable {
             if (txStream != null && txStream.isRunning()) {
                 throw new IllegalStateException("A transmit stream is already running");
             }
+            setStreamFormat(format, rxStream);
             txStream = BladeRfStream.start(this, handle(), layout, format, config, null, producer);
             return txStream;
         }
+    }
+
+    /**
+     * Sets the FPGA's sample format for a stream that is about to start, as
+     * bladerf_sync_config() does. bladerf_stream() sets it only after the channels
+     * are enabled, and the FPGA sends the format it had when they were enabled, so
+     * the start of a stream after one in another format (8-bit, packed or with
+     * timestamps, here or in another program) came in that format: Nuand/bladeRF#1158.
+     * Left to libbladeRF while a stream of the other direction runs, since the bits
+     * are shared.
+     */
+    private void setStreamFormat(SampleFormat format, BladeRfStream other) throws BladeRfException {
+        if (other != null && other.isRunning()) {
+            return;
+        }
+        long gpio = readConfigGpio();
+        long wanted = formatGpio(gpio, format, "bladerf2".equals(boardName()));
+        if (wanted != gpio) {
+            writeConfigGpio(wanted);
+        }
+    }
+
+    /** Returns the configuration GPIO value that libbladeRF sets for a format on the board. */
+    static long formatGpio(long gpio, SampleFormat format, boolean bladeRf2) {
+        boolean timestamps = format == SampleFormat.SC16_Q11_META || format == SampleFormat.SC8_Q7_META
+            || format == SampleFormat.PACKET_META;
+        long timestampBits = bladeRf2 ? GPIO_TIMESTAMP : GPIO_TIMESTAMP | GPIO_TIMESTAMP_DIV2;
+        gpio = timestamps ? gpio | timestampBits : gpio & ~timestampBits;
+        gpio = format == SampleFormat.PACKET_META ? gpio | GPIO_PACKET : gpio & ~GPIO_PACKET;
+        if (bladeRf2) {
+            boolean eightBit = format == SampleFormat.SC8_Q7 || format == SampleFormat.SC8_Q7_META;
+            gpio = eightBit ? gpio | GPIO_8BIT_MODE : gpio & ~GPIO_8BIT_MODE;
+            gpio = format == SampleFormat.SC16_Q11_PACKED ? gpio | GPIO_HIGHLY_PACKED_MODE
+                : gpio & ~GPIO_HIGHLY_PACKED_MODE;
+        }
+        return gpio;
     }
 
     private static void checkDirection(ChannelLayout layout, Direction direction) {

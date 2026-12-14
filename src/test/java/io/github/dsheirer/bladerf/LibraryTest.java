@@ -175,6 +175,30 @@ class LibraryTest {
     }
 
     @Test
+    void streamFormatSetsTheBladeRf2FormatBits() {
+        long other = 0x57;
+        long stale = other | BladeRfDevice.GPIO_8BIT_MODE | BladeRfDevice.GPIO_TIMESTAMP | BladeRfDevice.GPIO_PACKET
+            | BladeRfDevice.GPIO_HIGHLY_PACKED_MODE;
+        assertEquals(other, BladeRfDevice.formatGpio(stale, SampleFormat.SC16_Q11, true));
+        assertEquals(other | BladeRfDevice.GPIO_8BIT_MODE, BladeRfDevice.formatGpio(stale, SampleFormat.SC8_Q7, true));
+        assertEquals(other | BladeRfDevice.GPIO_8BIT_MODE | BladeRfDevice.GPIO_TIMESTAMP,
+            BladeRfDevice.formatGpio(other, SampleFormat.SC8_Q7_META, true));
+        assertEquals(other | BladeRfDevice.GPIO_HIGHLY_PACKED_MODE,
+            BladeRfDevice.formatGpio(stale, SampleFormat.SC16_Q11_PACKED, true));
+        assertEquals(other | BladeRfDevice.GPIO_PACKET | BladeRfDevice.GPIO_TIMESTAMP,
+            BladeRfDevice.formatGpio(other, SampleFormat.PACKET_META, true));
+    }
+
+    @Test
+    void streamFormatOnlySetsTheBladeRf1TimestampAndPacketBits() {
+        long other = 0x57 | BladeRfDevice.GPIO_8BIT_MODE | BladeRfDevice.GPIO_HIGHLY_PACKED_MODE;
+        long timestamps = BladeRfDevice.GPIO_TIMESTAMP | BladeRfDevice.GPIO_TIMESTAMP_DIV2;
+        assertEquals(other, BladeRfDevice.formatGpio(other | timestamps | BladeRfDevice.GPIO_PACKET,
+            SampleFormat.SC16_Q11, false));
+        assertEquals(other | timestamps, BladeRfDevice.formatGpio(other, SampleFormat.SC16_Q11_META, false));
+    }
+
+    @Test
     void channelsEncodeDirectionAndIndex() {
         assertEquals(2, Channel.RX1.code());
         assertEquals(1, Channel.RX1.index());
