@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
@@ -13,6 +14,7 @@ import java.lang.foreign.ValueLayout;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -218,5 +220,80 @@ class HardwareTest {
             awaitEnd(stream);
             assertInstanceOf(IllegalStateException.class, thrown.get());
         }
+    }
+
+    @Test
+    void streamStartsInItsFormatAfterAnotherFormat() throws Exception {
+        try (BladeRfDevice device = open()) {
+            Version fpga = device.fpgaVersion();
+            assumeTrue("bladerf2".equals(device.boardName()) && (fpga.major() > 0 || fpga.minor() >= 15),
+                "Needs a bladeRF 2.0 with FPGA 0.15 or later for 8-bit samples");
+            device.setRxMux(RxMux.COUNTER_12BIT);
+            try {
+                assertEquals(0, countersOffAfter(device, SampleFormat.SC8_Q7, SampleFormat.SC16_Q11));
+                assertEquals(0, countersOffAfter(device, SampleFormat.SC16_Q11, SampleFormat.SC8_Q7));
+            } finally {
+                // The FPGA keeps its RX mux across opens.
+                device.setRxMux(RxMux.BASEBAND);
+            }
+        }
+    }
+
+    /**
+     * Receives a little in one format, then streams the FPGA's 12-bit counter in another, and returns how many of
+     * the stream's first 65,536 samples don't follow it, after its first sample. In 8-bit formats, I is the counter
+     * shifted right by 4 and Q is minus the counter shifted right by 4.
+     */
+    private static int countersOffAfter(BladeRfDevice device, SampleFormat before, SampleFormat format)
+            throws Exception {
+        try (Arena arena = Arena.ofConfined()) {
+            device.syncConfig(ChannelLayout.RX_X1, before, 16, 8192, 8, TIMEOUT_MS);
+            device.enableChannel(Channel.RX0, true);
+            try {
+                MemorySegment samples = arena.allocate(before.byteLength(8192), 2);
+                device.syncRx(samples, 8192, null, TIMEOUT_MS);
+            } finally {
+                device.enableChannel(Channel.RX0, false);
+            }
+        }
+        boolean eightBit = format == SampleFormat.SC8_Q7;
+        int[] values = new int[2 * 65536];
+        AtomicInteger count = new AtomicInteger();
+        CountDownLatch full = new CountDownLatch(1);
+        BladeRfStream stream = device.startRx(ChannelLayout.RX_X1, format, new StreamConfig(16, 8192, 8), buffer -> {
+            int have = count.get();
+            if (eightBit) {
+                byte[] bytes = buffer.copyBytes();
+                for (int i = 0; i < bytes.length && have < values.length; i++) {
+                    values[have++] = bytes[i];
+                }
+            } else {
+                short[] shorts = buffer.copyShorts();
+                for (int i = 0; i < shorts.length && have < values.length; i++) {
+                    values[have++] = shorts[i];
+                }
+            }
+            count.set(have);
+            if (have < values.length) {
+                return true;
+            }
+            full.countDown();
+            return false;
+        });
+        assertTrue(full.await(10, TimeUnit.SECONDS), "Samples did not arrive");
+        awaitEnd(stream);
+        int off = 0;
+        for (int k = 2; k < values.length; k += 2) {
+            int i = values[k], q = values[k + 1], last = values[k - 2];
+            boolean follows;
+            if (eightBit) {
+                follows = (q == -i || q == -i - 1) && (i == last || i == last + 1 || (last == 127 && i == -128));
+            } else {
+                int next = last < 2047 ? last + 1 : -2047;
+                follows = i == next && q == -next;
+            }
+            off += follows ? 0 : 1;
+        }
+        return off;
     }
 }
